@@ -1,0 +1,58 @@
+// ============================================================================
+// Microsoft Sentinel & Log Analytics KQL Threat-Hunting Queries
+// Project: Azure Sentinel & Linux Cloud Security Monitoring Lab
+// ============================================================================
+
+// 1. SSH Brute-Force Attack Detection (5+ failed logins within 5 minutes)
+Syslog
+| where TimeGenerated > ago(24h)
+| where Facility in ("auth", "authpriv")
+| where ProcessName == "sshd"
+| where SyslogMessage has_any ("Failed password", "Invalid user", "authentication failure")
+| extend SourceIP = extract(@"from\s+(\d{1,3}(?:\.\d{1,3}){3})", 1, SyslogMessage)
+| extend TargetUser = extract(@"(?:for invalid user|for)\s+(\S+)", 1, SyslogMessage)
+| summarize FailedAttempts = count(), DistinctUsers = dcount(TargetUser),
+            FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated)
+            by Computer, SourceIP, bin(TimeGenerated, 5m)
+| where FailedAttempts >= 5
+| sort by FailedAttempts desc;
+
+// 2. Linux Privilege Escalation & Sensitive Sudo Command Hunting
+Syslog
+| where TimeGenerated > ago(24h)
+| where Facility in ("auth", "authpriv")
+| where ProcessName == "sudo"
+| where SyslogMessage has_any ("/etc/shadow", "/etc/sudoers", "chmod 777", "useradd", "usermod", "/bin/bash", "/bin/sh")
+| extend Actor = extract(@"^\s*(\S+)\s*:", 1, SyslogMessage)
+| extend Command = extract(@"COMMAND=(.+)$", 1, SyslogMessage)
+| project TimeGenerated, Computer, Actor, Command, SyslogMessage
+| sort by TimeGenerated desc;
+
+// 3. Suspicious Successful SSH Login Following Repeated Failures (Potential Compromise)
+let FailedIPs = Syslog
+| where TimeGenerated > ago(24h)
+| where ProcessName == "sshd" and SyslogMessage has "Failed password"
+| extend SourceIP = extract(@"from\s+(\d{1,3}(?:\.\d{1,3}){3})", 1, SyslogMessage)
+| summarize FailCount = count() by SourceIP
+| where FailCount >= 5;
+Syslog
+| where TimeGenerated > ago(24h)
+| where ProcessName == "sshd" and SyslogMessage has "Accepted"
+| extend SourceIP = extract(@"from\s+(\d{1,3}(?:\.\d{1,3}){3})", 1, SyslogMessage)
+| join kind=inner FailedIPs on SourceIP
+| project TimeGenerated, Computer, SourceIP, FailCount, SyslogMessage;
+
+// 4. Linux VM Abnormal CPU / Memory Resource Anomaly Detection
+Perf
+| where TimeGenerated > ago(24h)
+| where ObjectName == "Processor" and CounterName == "% Processor Time"
+| summarize AvgCPU = avg(CounterValue), MaxCPU = max(CounterValue) by Computer, bin(TimeGenerated, 5m)
+| where MaxCPU > 80
+| sort by MaxCPU desc;
+
+// 5. Detection Gap & Telemetry Ingestion Health Check (Heartbeat + Syslog Latency)
+Heartbeat
+| where TimeGenerated > ago(24h)
+| summarize LastHeartbeat = max(TimeGenerated), HeartbeatCount = count() by Computer, OSType, Version
+| extend MinutesSinceLastHeartbeat = datetime_diff('minute', now(), LastHeartbeat)
+| extend HealthStatus = iff(MinutesSinceLastHeartbeat > 10, "CRITICAL - Agent Offline", "Healthy");
